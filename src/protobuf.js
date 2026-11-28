@@ -70,7 +70,9 @@ export class ProtoReader {
     } else if (wire === 1) {
       this.pos += 8;
     } else if (wire === 2) {
-      this.pos += Number(this.readVarint());
+      // readVarint() 已经推进了 this.pos，必须先取出长度再加，不能在同一个表达式里 += this.pos
+      const len = Number(this.readVarint());
+      this.pos += len;
     } else if (wire === 5) {
       this.pos += 4;
     } else {
