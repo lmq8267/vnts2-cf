@@ -25,6 +25,7 @@ LEASE_DURATION = "86400"
 # 可选值：
 #   apac - 亚太地区     weur - 西欧
 #   enam - 北美东部     wnam - 北美西部
+#   sam（南美）、eeur（东欧）、oc（大洋洲）、afr（非洲）、me（中东）
 # 不设置则由 Cloudflare 自动选择离请求最近的位置。
 # 注意：这只是提示（hint），不是强制约束。
 LOCATION_HINT = "apac"
