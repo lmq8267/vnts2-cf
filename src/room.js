@@ -905,11 +905,26 @@ export class Vnts2Room {
     return { networks, gateways };
   }
 
-  async handleTestPage(request, url) {
-    const data = this.status();
-    if (wantsJson(request, url)) return Response.json(data);
-    return htmlResponse(renderTestHtml(data));
-  }
+async handleTestPage(request, url) {  
+  const data = this.status();  
+  // DO 出口探测：从 DO 所在机房请求 trace，colo 即 DO 实际位置  
+  try {  
+    const resp = await fetch("https://cloudflare.com/cdn-cgi/trace", {  
+      signal: AbortSignal.timeout(3000)  
+    });  
+    const text = await resp.text();  
+    const trace = {};  
+    for (const line of text.split("\n")) {  
+      const [k, v] = line.split("=");  
+      if (["colo", "loc", "ip"].includes(k)) trace[k] = v;  
+    }  
+    data["DO机房位置"] = trace.colo ? `${trace.colo} (${trace.loc || "?"})` : "未知";  
+  } catch (e) {  
+    data["DO机房位置"] = "探测失败";  
+  }  
+  if (wantsJson(request, url)) return Response.json(data);  
+  return htmlResponse(renderTestHtml(data));  
+}
 
   async handleRoomPage(request, url) {
     const auth = await this.authorizeStatusRequest(request, url);
@@ -1384,6 +1399,10 @@ function renderTestHtml(status) {
       <div class="status-item">
         <span class="status-label">网络编号数：</span>
         <span class="status-value">{{ status['网络编号数'] }} 个</span>
+      </div>
+      <div class="status-item">  
+        <span class="status-label">DO 机房位置：</span>  
+        <span class="status-value">{{ status['DO机房位置'] }}</span>  
       </div>
       <div class="status-item">
         <span class="status-label">客户端在线：</span>
