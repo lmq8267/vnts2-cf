@@ -1396,13 +1396,13 @@ function renderTestHtml(status) {
         <span class="status-label">已运行：</span>
         <span class="status-value">{{ status['已运行'] }}</span>
       </div>
-      <div class="status-item">
-        <span class="status-label">网络编号数：</span>
-        <span class="status-value">{{ status['网络编号数'] }} 个</span>
-      </div>
       <div class="status-item">  
         <span class="status-label">DO 机房位置：</span>  
         <span class="status-value">{{ status['DO机房位置'] }}</span>  
+      </div>
+      <div class="status-item">
+        <span class="status-label">网络编号数：</span>
+        <span class="status-value">{{ status['网络编号数'] }} 个</span>
       </div>
       <div class="status-item">
         <span class="status-label">客户端在线：</span>
