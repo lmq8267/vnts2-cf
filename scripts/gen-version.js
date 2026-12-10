@@ -1,6 +1,6 @@
 // 此文件由 gen-version.js 自动生成，请勿手动修改
 import { execSync } from "child_process";
-import { writeFileSync } from "fs";
+import { readFileSync, writeFileSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 
@@ -33,5 +33,16 @@ export const SERVER_VERSION = ${JSON.stringify(version)};
 `;
 
 const outPath = join(__dirname, "..", "src", "version.js");
+// 内容未变化时不写文件：wrangler dev 会监听 src，重复写同一内容会不断触发重建
+let previous = "";
+try {
+  previous = readFileSync(outPath, "utf-8");
+} catch (error) {
+  // 首次生成时文件不存在，继续写入
+}
+if (previous === content) {
+  console.log(`[gen-version] SERVER_VERSION = ${version}（未变化）`);
+  process.exit(0);
+}
 writeFileSync(outPath, content, "utf-8");
 console.log(`[gen-version] SERVER_VERSION = ${version}`);

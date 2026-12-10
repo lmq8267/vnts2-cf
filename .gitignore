@@ -1,1 +1,5 @@
 src/version.js
+
+# vnt2 客户端在项目目录运行时会生成日志和 IPC 端口文件，避免把测试日志提交到仓库
+/logs/
+test/PORT

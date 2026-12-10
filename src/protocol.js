@@ -21,7 +21,12 @@ export const MSG = {
   QUIC: 17,
   RELAY_PROBE_REPLY: 18,
   RELAY_PROBE_CLIENT: 18,
-  RELAY_PROBE_REPLY_CLIENT: 19
+  RELAY_PROBE_REPLY_CLIENT: 19,
+  // vnt2 2.0.13 在虚拟 IP 变更后发送的快速注册通告，避免断开重连
+  FAST_REG: 22,
+  // vnt2 2.0.13 的自动子网同步，仅在客户端开启 --auto-sync-subnet 时使用
+  SUBNET_SYNC_REQ: 23,
+  SUBNET_SYNC_RES: 24
 };
 
 export const FLAG_COMPRESSED = 0x80;
@@ -37,14 +42,26 @@ export function parseRequestMessage(bytes) {
     else if (field === 2 && wire === 2) {
       r.readBytes();
       out.confirmReg = {};
-    } else r.skip(wire);
+    } else if (field === 3 && wire === 2) out.fastReg = parseFastRegRequest(r.readBytes());
+    else r.skip(wire);
+  }
+  return out;
+}
+
+function parseFastRegRequest(bytes) {
+  const r = new ProtoReader(bytes);
+  const out = { ip: undefined };
+  while (!r.eof()) {
+    const { field, wire } = r.readTag();
+    if (field === 1 && wire === 5) out.ip = r.readFixed32();
+    else r.skip(wire);
   }
   return out;
 }
 
 function parseRegRequest(bytes) {
   const r = new ProtoReader(bytes);
-  const reg = { ip: undefined, keySign: undefined, ipVariable: false, serverId: 0, registrationMode: 0 };
+  const reg = { ip: undefined, keySign: undefined, ipVariable: false, serverId: 0, registrationMode: 0, advertisedSubnets: [], clientType: 0 };
   while (!r.eof()) {
     const { field, wire } = r.readTag();
     if (field === 1 && wire === 2) reg.networkCode = r.readString();
@@ -56,20 +73,87 @@ function parseRegRequest(bytes) {
     else if (field === 7 && wire === 0) reg.ipVariable = r.readBool();
     else if (field === 8 && wire === 5) reg.serverId = r.readFixed32();
     else if (field === 9 && wire === 0) reg.registrationMode = Number(r.readVarint());
+    else if (field === 10 && wire === 2) reg.advertisedSubnets.push(parseIpv4Subnet(r.readBytes()));
+    else if (field === 15 && wire === 0) reg.clientType = Number(r.readVarint());
     else r.skip(wire);
   }
   return reg;
 }
 
-export function encodeRegResponse({ ip, prefixLen, gateway, serverVersion }) {
+function parseIpv4Subnet(bytes) {
+  const r = new ProtoReader(bytes);
+  const subnet = { network: 0, prefixLen: 0 };
+  while (!r.eof()) {
+    const { field, wire } = r.readTag();
+    if (field === 1 && wire === 5) subnet.network = r.readFixed32();
+    else if (field === 2 && wire === 0) subnet.prefixLen = Number(r.readVarint());
+    else r.skip(wire);
+  }
+  return subnet;
+}
+
+export function encodeRegResponse({ ip, prefixLen, gateway, serverVersion, subnetSyncSupported = false, serverInstanceId }) {
   const m = new ProtoWriter();
   m.fixed32(1, ip);
   m.uint(2, prefixLen);
   m.fixed32(3, gateway);
   m.string(4, serverVersion);
+  // 声明支持后，客户端才会在开启 --auto-sync-subnet 时发送 SubnetSyncReq
+  m.bool(5, !!subnetSyncSupported);
+  // 与 Rust vnts2 对齐，返回本次实例的随机 ID；不声明 multi_link/application 能力
+  if (serverInstanceId && serverInstanceId.length) m.bytes(8, serverInstanceId);
   const w = new ProtoWriter();
   w.message(1, m.finish());
   return w.finish();
+}
+
+export function parseSubnetSyncRequest(bytes) {
+  const r = new ProtoReader(bytes);
+  const out = { knownHash: new Uint8Array(0) };
+  while (!r.eof()) {
+    const { field, wire } = r.readTag();
+    if (field === 1 && wire === 2) out.knownHash = r.readBytes();
+    else r.skip(wire);
+  }
+  return out;
+}
+
+export function encodeSubnetSyncResponse({ snapshotHash = new Uint8Array(0), nodes = [] } = {}) {
+  const w = new ProtoWriter();
+  if (snapshotHash.length) w.bytes(1, snapshotHash);
+  for (const node of nodes) {
+    const n = new ProtoWriter();
+    n.fixed32(1, node.ip);
+    for (const subnet of node.subnets || []) {
+      const s = new ProtoWriter();
+      s.fixed32(1, subnet.network);
+      s.uint(2, subnet.prefixLen);
+      n.message(2, s.finish());
+    }
+    w.message(2, n.finish());
+  }
+  return w.finish();
+}
+
+export function parseSubnetSyncResponse(bytes) {
+  const r = new ProtoReader(bytes);
+  const out = { snapshotHash: new Uint8Array(0), nodes: [] };
+  while (!r.eof()) {
+    const { field, wire } = r.readTag();
+    if (field === 1 && wire === 2) out.snapshotHash = r.readBytes();
+    else if (field === 2 && wire === 2) {
+      const nr = new ProtoReader(r.readBytes());
+      const node = { ip: 0, subnets: [] };
+      while (!nr.eof()) {
+        const tag = nr.readTag();
+        if (tag.field === 1 && tag.wire === 5) node.ip = nr.readFixed32();
+        else if (tag.field === 2 && tag.wire === 2) node.subnets.push(parseIpv4Subnet(nr.readBytes()));
+        else nr.skip(tag.wire);
+      }
+      out.nodes.push(node);
+    } else r.skip(wire);
+  }
+  return out;
 }
 
 export function encodeErrorResponse(code, message) {
@@ -86,6 +170,20 @@ export function encodeConfirmRegResponse(success) {
   c.bool(1, success);
   const w = new ProtoWriter();
   w.message(3, c.finish());
+  return w.finish();
+}
+
+export function encodeFastRegResponse(success) {
+  const f = new ProtoWriter();
+  // success=false 也必须显式写入：oneof 内字段缺失会让 vnt2 2.0.13 的
+  // ResponseMessage::decode 得到空 payload 并抛 "unsupported"。
+  f.tag(1, 0);
+  f.varint(success ? 1n : 0n);
+  const body = f.finish();
+  const w = new ProtoWriter();
+  w.tag(4, 2);
+  w.varint(BigInt(body.length));
+  w.append(body);
   return w.finish();
 }
 
@@ -195,6 +293,19 @@ function encodeServerNetworkInfo(network) {
     const c = new ProtoWriter();
     c.fixed32(1, client.ip);
     c.uint(2, client.latencyMs || client.latency_ms || 0);
+    // 字段号与 Rust vnts2/proto/server_message.proto 的 ClientLatencyInfo 保持一致
+    if (client.clientType) c.uint(4, client.clientType);
+    if (client.deviceId) c.string(5, client.deviceId);
+    if (client.name) c.string(6, client.name);
+    if (client.version) c.string(7, client.version);
+    if (client.keySign) c.string(8, client.keySign);
+    // 互联服务端之间的子网同步；旧服务端会忽略未知字段
+    for (const subnet of client.subnets || []) {
+      const s = new ProtoWriter();
+      s.fixed32(1, subnet.network);
+      s.uint(2, subnet.prefixLen);
+      c.message(3, s.finish());
+    }
     w.message(2, c.finish());
   }
   return w.finish();
@@ -315,11 +426,17 @@ function parseServerNetworkInfo(bytes) {
 
 function parseClientLatencyInfo(bytes) {
   const r = new ProtoReader(bytes);
-  const out = { ip: 0, latencyMs: 10 };
+  const out = { ip: 0, latencyMs: 10, subnets: [], deviceId: "", name: "", version: "", keySign: "", clientType: 0 };
   while (!r.eof()) {
     const { field, wire } = r.readTag();
     if (field === 1 && wire === 5) out.ip = r.readFixed32();
     else if (field === 2 && wire === 0) out.latencyMs = r.readU32();
+    else if (field === 3 && wire === 2) out.subnets.push(parseIpv4Subnet(r.readBytes()));
+    else if (field === 4 && wire === 0) out.clientType = r.readU32();
+    else if (field === 5 && wire === 2) out.deviceId = r.readString();
+    else if (field === 6 && wire === 2) out.name = r.readString();
+    else if (field === 7 && wire === 2) out.version = r.readString();
+    else if (field === 8 && wire === 2) out.keySign = r.readString();
     else r.skip(wire);
   }
   return out;

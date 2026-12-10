@@ -22,11 +22,16 @@ LEASE_DURATION = "86400"
 # GATEWAY_NAME = "服务器"
 
 # Durable Object 位置提示。让 DO 实例尽量在指定区域创建，降低客户端连接延迟。
-# 可选值：
-#   apac - 亚太地区     weur - 西欧
-#   enam - 北美东部     wnam - 北美西部
+# 可选值（只能填一个，全部为小写）：
+#   wnam    北美西部              enam    北美东部
+#   sam     南美洲                weur    西欧
+#   eeur    东欧                  apac    亚太地区
+#   apac-ne 亚太东北部（东北亚）  apac-se 亚太东南部（东南亚）
+#   oc      大洋洲                afr     非洲
+#   me      中东
 # 不设置则由 Cloudflare 自动选择离请求最近的位置。
-# 注意：这只是提示（hint），不是强制约束。
+# 注意：这只是提示（hint），不是强制约束；只有首次创建 DO 时生效，已有 DO 不会迁移。
+# 官方目前不在 sam/afr/me 实际创建 DO，这些提示会被就近放到其他区域。
 LOCATION_HINT = "apac"
 
 # 可选的多个 vnts2-cf 服务端互联配置。
@@ -41,8 +46,10 @@ SERVER_TOKEN = ""
 # 维护周期，单位秒：清理租约、刷新互联客户端列表、向本地客户端发送网关 Ping。
 MAINTENANCE_INTERVAL = "15"
 
-# 禁止服务端中转客户端数据。启用后仍允许注册、客户端列表、Ping/Pong、打洞握手；
-# TURN/QUIC/广播类服务端中转会被丢弃，客户端只能依赖 P2P，P2P 不通则业务流量不通。
+# 禁止服务端中转客户端数据。启用后仍允许注册、客户端列表、RPC、FastReg/SubnetSync、
+# Ping/Pong、P2P 打洞信令、网关自身的 ICMP 应答，以及不超过 2048 字节的本服务端
+# 广播/选择性广播（ARP、DHCP、mDNS 等发现流量，预留 AEAD/FEC 开销）；TURN/QUIC/RELAY_PROBE、
+# 大包广播以及互联服务端注入的数据会被丢弃。客户端只能依赖 P2P，P2P 不通则业务流量不通。
 # 只有 true/1/yes/on 会禁止中转；其他值或留空默认启用中转。
 DISABLE_RELAY = "0"
 

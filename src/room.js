@@ -4,18 +4,99 @@ import {
   encodeClientSimpleInfoList,
   encodeConfirmRegResponse,
   encodeErrorResponse,
+  encodeFastRegResponse,
   encodeRegResponse,
   encodeRpcClientListResponse,
   encodeServerMessage,
+  encodeSubnetSyncResponse,
   makePacket,
   parseServerMessage,
   parseRequestMessage,
   parseRpcRequest,
   parseSelectiveBroadcast,
+  parseSubnetSyncRequest,
   readPacket
 } from "./protocol.js";
 import { contains, defaultNetworkConfig, intToIp, isNetworkAllowed, networkConfigFromClientIp, parseNetworks } from "./ip.js";
+import { isWebSocketUpgrade } from "./http.js";
 import { SERVER_VERSION as GEN_VERSION } from "./version.js";
+
+const REGION_NAME_CACHE = new Map();
+const REGION_EN_NAME_CACHE = new Map();
+const SPECIAL_REGION_NAMES = { HK: "中国香港", MO: "中国澳门", TW: "中国台湾" };
+const MAX_SUBNETS_PER_DEVICE = 256;
+const MAX_SNAPSHOT_SUBNETS = 1024;
+// 关闭中继后仍保留 ARP/DHCP/mDNS 等小包广播；正常虚拟 MTU 是 1500，
+// 再留出 AEAD/FEC 开销，超过 2048 字节的广播可能被当成批量数据中继，直接丢弃。
+const MAX_RELAY_DISABLED_BROADCAST_BYTES = 2048;
+
+// 客户端上报的子网来自 -o 输出；校验前缀和网络地址，避免把主机地址或默认路由写进快照
+function normalizeSubnets(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (!item || !Number.isInteger(item.network) || !Number.isInteger(item.prefixLen)) continue;
+    const prefix = item.prefixLen;
+    if (prefix < 1 || prefix > 32) continue;
+    const network = item.network >>> 0;
+    const mask = prefix === 32 ? 0xffffffff : (0xffffffff << (32 - prefix)) >>> 0;
+    if (((network & mask) >>> 0) !== network) continue;
+    const key = `${network}/${prefix}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ network, prefixLen: prefix });
+    if (out.length >= MAX_SUBNETS_PER_DEVICE) break;
+  }
+  return out;
+}
+
+// 与 Rust vnts2 的 canonical_subnet_snapshot 保持一致：
+// 同一 CIDR 归 IP 最小的节点，重叠但不同的 CIDR 全部保留，供客户端按最长前缀路由。
+function canonicalSubnetNodes(byIp, excludeIp) {
+  const claimed = new Set();
+  const nodes = [];
+  const ips = Array.from(byIp.keys()).filter((ip) => ip !== excludeIp).sort((a, b) => a - b);
+  for (const ip of ips) {
+    const subnets = (byIp.get(ip) || []).slice().sort((a, b) => a.network - b.network || a.prefixLen - b.prefixLen);
+    const kept = [];
+    let previous = "";
+    for (const subnet of subnets) {
+      const key = `${subnet.network}/${subnet.prefixLen}`;
+      if (key === previous) continue;
+      previous = key;
+      if (claimed.has(key)) continue;
+      claimed.add(key);
+      kept.push({ network: subnet.network >>> 0, prefixLen: subnet.prefixLen });
+    }
+    if (kept.length) nodes.push({ ip: ip >>> 0, subnets: kept });
+  }
+  return nodes;
+}
+
+// 按 Rust canonical_subnet_snapshot 的字节序计算 hash，便于多服务端/主备切换时保持同一快照标识
+function canonicalSubnetHashBytes(nodes) {
+  let size = 4;
+  for (const node of nodes) size += 4 + 4 + node.subnets.length * 5;
+  const out = new Uint8Array(size);
+  const view = new DataView(out.buffer);
+  let pos = 0;
+  view.setUint32(pos, nodes.length, false);
+  pos += 4;
+  for (const node of nodes) {
+    view.setUint32(pos, node.ip >>> 0, false);
+    pos += 4;
+    view.setUint32(pos, node.subnets.length, false);
+    pos += 4;
+    for (const subnet of node.subnets) {
+      view.setUint32(pos, subnet.network >>> 0, false);
+      pos += 4;
+      out[pos] = subnet.prefixLen;
+      pos += 1;
+    }
+  }
+  return out;
+}
 
 const REG_NORMAL = 0;
 const REG_PRE_REGISTER = 1;
@@ -60,6 +141,11 @@ export class Vnts2Room {
     this.disableRelay = parseBool(env.DISABLE_RELAY || "");
     this.lastError = "";
     this.startTime = Date.now();
+    // 与 Rust vnts2 一致，每次实例启动生成随机 32 字节实例 ID，供客户端识别服务端实例
+    this.serverInstanceId = crypto.getRandomValues(new Uint8Array(32));
+    // DO 机房位置探测缓存：/test 会自动刷新，不缓存会反复向 trace 端点发子请求
+    this.doLocationCache = null;
+    this.doLocationCacheTime = 0;
     this._dataDirty = false;
     this._logPersistScheduled = false;
   }
@@ -70,7 +156,8 @@ export class Vnts2Room {
       const url = new URL(request.url);
       if (url.pathname.startsWith("/peer/")) return await this.handlePeerRequest(request, url);
       if (url.pathname === "/peer") return await this.handlePeerPage(request, url);
-      if (request.headers.get("Upgrade") === "websocket") return this.acceptWebSocket(request);
+      // Worker 入口和 DO 入口都要大小写不敏感，否则代理改写 Upgrade 后会在这里再次被拒
+      if (url.pathname === "/" && isWebSocketUpgrade(request)) return this.acceptWebSocket(request);
       if (url.pathname === "/test") return await this.handleTestPage(request, url);
       if (url.pathname === "/room") return await this.handleRoomPage(request, url);
       if (url.pathname === "/log") return await this.handleLogPage(request, url);
@@ -103,6 +190,7 @@ export class Vnts2Room {
               online: false,
               socket: undefined,
               sessionId: undefined,
+              subnets: normalizeSubnets(record.subnets),
               disconnectTime: safeTimestamp(record.disconnectTime, Date.now())
             });
             net.ipToDevice.set(record.ip >>> 0, record.deviceId);
@@ -156,7 +244,7 @@ export class Vnts2Room {
     server.accept();
     const sessionId = this.nextSessionId++;
     const remote = getClientIp(request);
-    this.sessions.set(sessionId, { id: sessionId, socket: server, registered: false, remote });
+    this.sessions.set(sessionId, { id: sessionId, socket: server, registered: false, remote, geo: this.getClientGeo(request) });
     this.logInfo(`收到 WebSocket 连接，会话=${sessionId} 来源=${remote || "未知"}`);
     server.addEventListener("message", (event) => this.handleMessage(sessionId, event.data).catch((error) => this.closeWithError(sessionId, error).catch((closeError) => this.reportError(`关闭异常会话失败 会话=${sessionId}`, closeError))));
     server.addEventListener("close", (event) => {
@@ -206,6 +294,11 @@ export class Vnts2Room {
     const isNewNetwork = !this.networks.has(reg.networkCode);
     if (isNewNetwork && this.networks.size >= MAX_NETWORKS) throw new Error("服务端网络数量已达到上限");
     const net = this.ensureNetwork(reg.networkCode, networkConfigFromClientIp(reg.ip, this.defaultGatewayIp));
+    // 互联客户端同步可能先建出一个只有远端客户端的空网络，配置是默认网段；
+    // 首个本地客户端注册时应由它的 --ip 决定本服务端网段，否则会误判 IP 不在网段。
+    if (!net.devices.size && reg.ip !== undefined) {
+      net.config = networkConfigFromClientIp(reg.ip, this.defaultGatewayIp);
+    }
     const cfg = net.config;
     let allocation;
     try {
@@ -216,6 +309,10 @@ export class Vnts2Room {
       throw error;
     }
     const { ip, device } = allocation;
+    // 地区来自 WebSocket 握手时的 Cloudflare 接入信息，随设备记录持久化供 /room 展示
+    device.geo = session.geo || device.geo || null;
+    // 每次注册都覆盖子网列表；空列表表示该客户端不再通告子网
+    device.subnets = normalizeSubnets(reg.advertisedSubnets);
     this._dataDirty = true;
     session.registered = true;
     session.networkCode = reg.networkCode;
@@ -227,7 +324,7 @@ export class Vnts2Room {
     device.sessionId = session.id;
     device.online = true;
 
-    this.send(session, encodeRegResponse({ ip, prefixLen: cfg.prefix, gateway: cfg.gateway, serverVersion: this.serverVersion }));
+    this.send(session, encodeRegResponse({ ip, prefixLen: cfg.prefix, gateway: cfg.gateway, serverVersion: this.serverVersion, subnetSyncSupported: true, serverInstanceId: this.serverInstanceId }));
     this.logInfo(`注册成功 网络编号=${reg.networkCode} 设备ID=${reg.deviceId} 虚拟IP=${intToIp(ip)} 注册模式=${session.pendingConfirmation ? "预注册" : "普通"} 客户端版本=${reg.version || "未知"}${reg.name ? ` 设备名称=${reg.name}` : ""}`);
     if (!session.pendingConfirmation) {
       await this.persistSoon();
@@ -237,6 +334,8 @@ export class Vnts2Room {
 
   validateReg(reg) {
     if (!reg.networkCode) throw new Error("网络编号不能为空");
+    // Rust vnts2 会按 client_type 区分 IKEv2/WireGuard/远程桌面；CF 版只实现 VNT 客户端
+    if (reg.clientType !== 0) throw new Error("CF 版仅支持 VNT 客户端类型");
     if (reg.networkCode.length > 32) throw new Error("网络编号长度不能超过 32 个字符");
     if (!reg.deviceId) throw new Error("设备 ID 不能为空");
     if (reg.deviceId.length > 64) throw new Error("设备 ID 长度不能超过 64 个字符");
@@ -247,7 +346,8 @@ export class Vnts2Room {
   allocateIp(net, cfg, reg, sessionId) {
     const existing = net.devices.get(reg.deviceId);
     const expected = reg.ip;
-    const currentMatches = existing && (expected === undefined || existing.ip === expected);
+    const existingValid = existing && existing.ip !== cfg.gateway && existing.ip !== cfg.network && existing.ip !== cfg.broadcast && contains(cfg, existing.ip);
+    const currentMatches = existingValid && (expected === undefined || existing.ip === expected);
     if (currentMatches) {
       if (!existing.ip) existing.ip = this.findAvailableIp(net, cfg);
       existing.name = reg.name || "";
@@ -265,7 +365,10 @@ export class Vnts2Room {
     const oldIp = existing?.ip;
     let ip = expected;
     if (ip !== undefined) {
-      if (ip === cfg.gateway) {
+      if (ip === cfg.network || ip === cfg.broadcast) {
+        if (!reg.ipVariable) throw new Error("不能使用网络地址或广播地址");
+        ip = undefined;
+      } else if (ip === cfg.gateway) {
         if (!reg.ipVariable) throw new Error("此IP为网关IP，不允许使用");
         ip = undefined;
       } else if (!contains(cfg, ip)) {
@@ -296,6 +399,7 @@ export class Vnts2Room {
       dataVersion: 0,
       txBytes: existing?.txBytes || 0,
       rxBytes: existing?.rxBytes || 0,
+      subnets: existing?.subnets || [],
       sessionId
     };
     net.devices.set(reg.deviceId, device);
@@ -323,45 +427,40 @@ export class Vnts2Room {
       return;
     }
 
+    if (this.disableRelay && isRelayDisabledPacket(packet)) {
+      this.logDebug(`禁止中转已启用，丢弃数据中转 网络编号=${session.networkCode} 类型=${packet.msgType} 目标=${intToIp(packet.destId)} 长度=${packet.payload.length}`);
+      return;
+    }
+
     if ([MSG.TURN, MSG.PING, MSG.PONG, MSG.PUNCH_START_1, MSG.PUNCH_START_2, MSG.QUIC, MSG.RELAY_PROBE, MSG.RELAY_PROBE_CLIENT, MSG.RELAY_PROBE_REPLY_CLIENT].includes(packet.msgType)) {
-      if (this.disableRelay && isRelayDataMessage(packet.msgType)) {
-        this.logDebug(`禁止中转已启用，丢弃数据中转 网络编号=${session.networkCode} 类型=${packet.msgType} 目标=${intToIp(packet.destId)}`);
-        return;
-      }
       const copy = new Uint8Array(bytes);
       if (!decrementTtl(copy)) return;
       if (this.peerServers.length) await this.refreshPeerClientCache();
       if (!this.forwardToIp(net, packet.destId, copy)) await this.forwardToPeers(session.networkCode, packet.destId, copy);
     } else if (packet.msgType === MSG.BROADCAST) {
-      if (this.disableRelay) {
-        this.logDebug(`禁止中转已启用，丢弃广播中转 网络编号=${session.networkCode} 来源=${intToIp(packet.srcId)}`);
-        return;
-      }
       const copy = new Uint8Array(bytes);
       if (!decrementTtl(copy)) return;
       this.broadcast(net, packet.srcId, copy);
     } else if (packet.msgType === MSG.EXCLUDE_BROADCAST || packet.msgType === MSG.TARGET_BROADCAST) {
-      if (this.disableRelay) {
-        this.logDebug(`禁止中转已启用，丢弃选择性广播中转 网络编号=${session.networkCode} 来源=${intToIp(packet.srcId)}`);
-        return;
-      }
       const selective = parseSelectiveBroadcast(packet.payload);
       const inner = new Uint8Array(selective.data);
-      const innerPacket = readPacket(inner);
+      readPacket(inner);
       if (!decrementTtl(inner)) return;
       if (packet.msgType === MSG.EXCLUDE_BROADCAST) {
         for (const device of net.devices.values()) {
           if (device.online && device.ip !== packet.srcId && !selective.ips.has(device.ip)) this.sendDevice(device, inner);
         }
       } else {
+        // 与 Rust vnts2 一致：广播和选择性广播只在本服务端网络内分发，不跨互联服务端
         for (const ip of selective.ips) {
-          if (ip !== packet.srcId && !this.forwardToIp(net, ip, inner, innerPacket.destId)) await this.forwardToPeers(session.networkCode, ip, inner);
+          if (ip !== packet.srcId) this.forwardToIp(net, ip, inner);
         }
       }
     }
   }
 
   async handleGateway(session, packet, bytes) {
+    // 网关 ICMP 是服务端自身应答，不属于客户端之间的数据中继，DISABLE_RELAY 下仍保留
     if (packet.msgType === MSG.TURN) {
       const reply = makeIcmpEchoReply(packet);
       if (reply) this.send(session, reply);
@@ -392,13 +491,109 @@ export class Vnts2Room {
       await this.refreshPeerClientCache();
       const payload = encodeRpcClientListResponse(req.id, this.clientInfoList(session));
       this.send(session, makePacket(MSG.RPC_RES, payload, { gateway: true, ttl: 1 }));
+    } else if (packet.msgType === MSG.FAST_REG) {
+      await this.handleFastReg(session, packet);
+    } else if (packet.msgType === MSG.SUBNET_SYNC_REQ) {
+      await this.handleSubnetSync(session, packet);
     }
+  }
+
+  async handleFastReg(session, packet) {
+    let newIp;
+    try {
+      newIp = parseRequestMessage(packet.payload).fastReg?.ip;
+    } catch (error) {
+      this.logInfo(`快速注册解析失败 网络编号=${session.networkCode} 设备ID=${session.deviceId} 原因=${errorMessage(error)}`);
+      this.send(session, makePacket(MSG.FAST_REG, encodeFastRegResponse(false), { gateway: true, ttl: 1 }));
+      return;
+    }
+
+    const net = this.ensureNetwork(session.networkCode);
+    const device = net.devices.get(session.deviceId);
+    const cfg = net.config;
+    let failure = "";
+    if (!device || device.sessionId !== session.id) failure = "会话已失效";
+    else if (newIp === undefined) failure = "请求缺少IP";
+    else if (newIp === cfg.gateway) failure = "不能使用网关IP";
+    else if (newIp === cfg.network || newIp === cfg.broadcast) failure = "不能使用网络地址或广播地址";
+    else if (!contains(cfg, newIp)) failure = `IP不在${cfg.cidr}网段`;
+    else {
+      const owner = net.ipToDevice.get(newIp >>> 0);
+      if (owner && owner !== session.deviceId) failure = `IP已被设备${owner}占用`;
+    }
+
+    if (failure) {
+      this.send(session, makePacket(MSG.FAST_REG, encodeFastRegResponse(false), { gateway: true, ttl: 1 }));
+      this.logInfo(`快速注册失败 网络编号=${session.networkCode} 设备ID=${session.deviceId} 新IP=${newIp === undefined ? "无" : intToIp(newIp)} 原因=${failure}`);
+      return;
+    }
+
+    const oldIp = device.ip;
+    if (oldIp !== newIp) {
+      net.ipToDevice.delete(oldIp);
+      device.ip = newIp >>> 0;
+      net.ipToDevice.set(device.ip, session.deviceId);
+      session.ip = device.ip;
+      this._dataDirty = true;
+      // 推送客户端列表依赖 dataVersion 变化，IP 变更必须递增让其他客户端刷新
+      this.bump(net, device);
+      this.logInfo(`快速注册成功 网络编号=${session.networkCode} 设备ID=${session.deviceId} 虚拟IP=${intToIp(oldIp)}→${intToIp(device.ip)}`);
+    }
+    this.send(session, makePacket(MSG.FAST_REG, encodeFastRegResponse(true), { gateway: true, ttl: 1 }));
+    await this.persistSoon();
+  }
+
+  async handleSubnetSync(session, packet) {
+    const net = this.ensureNetwork(session.networkCode);
+    const device = net.devices.get(session.deviceId);
+    if (!device || device.sessionId !== session.id) return;
+    const { knownHash } = parseSubnetSyncRequest(packet.payload);
+    const snapshot = await this.getSubnetSnapshot(net, session.ip);
+    const same = knownHash.length === snapshot.hash.length && knownHash.every((value, index) => value === snapshot.hash[index]);
+    // 与 Rust vnts2 一致：hash 相同不回包，客户端会保留上一次的自动子网路由。
+    // 不能回空 nodes，否则客户端会把 subnet_nodes 覆盖成空并清除路由。
+    if (same) {
+      this.logDebug(`子网同步无变化 网络编号=${session.networkCode} 设备ID=${session.deviceId}`);
+      return;
+    }
+    this.send(session, makePacket(MSG.SUBNET_SYNC_RES, encodeSubnetSyncResponse({
+      snapshotHash: snapshot.hash,
+      nodes: snapshot.nodes
+    }), { gateway: true, ttl: 1 }));
+    this.logDebug(`子网同步下发 网络编号=${session.networkCode} 设备ID=${session.deviceId} 节点=${snapshot.nodes.length}`);
+  }
+
+  async getSubnetSnapshot(net, excludeIp) {
+    const byIp = new Map();
+    let total = 0;
+    const add = (ip, subnets) => {
+      if (!Number.isInteger(ip) || !Array.isArray(subnets) || !subnets.length) return;
+      const remaining = MAX_SNAPSHOT_SUBNETS - total;
+      if (remaining <= 0) return;
+      const accepted = subnets.slice(0, remaining);
+      const list = byIp.get(ip) || [];
+      list.push(...accepted);
+      byIp.set(ip, list);
+      total += accepted.length;
+    };
+    for (const device of net.devices.values()) {
+      if (device.online) add(device.ip >>> 0, device.subnets);
+    }
+    // 互联服务端上的客户端子网也参与快照；同 IP 的子网合并后由 canonical 规则去重
+    for (const remote of this.remoteClients(net.code)) {
+      if (remote.online) add(remote.ip >>> 0, remote.subnets);
+    }
+    const nodes = canonicalSubnetNodes(byIp, excludeIp >>> 0);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", canonicalSubnetHashBytes(nodes)));
+    return { hash: digest, nodes };
   }
 
   changedClientSimpleList(session, dataVersion, time) {
     const net = this.ensureNetwork(session.networkCode);
-    if (dataVersion === net.dataVersion) return null;
-    const isAll = dataVersion > net.dataVersion;
+    const forceFull = !!net.forceFullClientList;
+    if (!forceFull && dataVersion === net.dataVersion) return null;
+    const isAll = forceFull || dataVersion > net.dataVersion;
+    if (forceFull) net.forceFullClientList = false;
     const list = [];
     for (const device of net.devices.values()) {
       if (!device.ip || device.ip === session.ip) continue;
@@ -456,9 +651,9 @@ export class Vnts2Room {
     const device = deviceId ? net.devices.get(deviceId) : undefined;
     if (!device?.online) return false;
     device.rxBytes = (device.rxBytes || 0) + bytes.length;
-    this.sendDevice(device, bytes);
-    this.logDebug(`本地转发 目标=${intToIp(ip)} 字节=${bytes.length}`);
-    return true;
+    const sent = this.sendDevice(device, bytes);
+    this.logDebug(`本地转发 目标=${intToIp(ip)} 字节=${bytes.length} 成功=${sent}`);
+    return sent;
   }
 
   broadcast(net, srcIp, bytes) {
@@ -512,9 +707,16 @@ export class Vnts2Room {
     if (url.pathname === "/peer/forward") {
       const networkCode = url.searchParams.get("network") || "";
       const dest = Number(url.searchParams.get("dest") || 0) >>> 0;
+      // 互联入口同样按白名单限制，避免旧网络或伪造 network 参数串到其他组网
+      if (!isNetworkAllowed(this.allowedNetworks, networkCode)) return Response.json({ delivered: false });
       const net = this.networks.get(networkCode);
       if (!net) return Response.json({ delivered: false });
       const bytes = await readRequestBytes(request);
+      const packet = readPacket(bytes);
+      if (this.disableRelay && isRelayDisabledPacket(packet)) {
+        this.logDebug(`禁止中转已启用，拒绝互联数据 网络=${networkCode} 类型=${packet.msgType} 目标=${intToIp(packet.destId)} 长度=${packet.payload.length}`);
+        return Response.json({ delivered: false });
+      }
       const delivered = this.forwardToIp(net, dest, bytes);
       this.logDebug(`互联转发接收 网络=${networkCode} 目标=${intToIp(dest)} 已投递=${delivered}`);
       return Response.json({ delivered });
@@ -550,10 +752,18 @@ export class Vnts2Room {
 
     if (msg.forwardData) {
       const networkCode = msg.forwardData.networkCode || "";
+      if (!isNetworkAllowed(this.allowedNetworks, networkCode)) {
+        this.logInfo(`互联转发拒绝 网络编号=${networkCode} 原因=网络不在白名单`);
+        return peerProtoResponse({ authRes: { success: false, message: "network not allowed" } });
+      }
       const net = this.networks.get(networkCode);
       let delivered = false;
       if (net) {
         const packet = readPacket(msg.forwardData.data);
+        if (this.disableRelay && isRelayDisabledPacket(packet)) {
+          this.logInfo(`禁止中转已启用，拒绝互联数据 网络编号=${networkCode} 类型=${packet.msgType} 目标=${intToIp(packet.destId)} 长度=${packet.payload.length}`);
+          return peerProtoResponse({ authRes: { success: false, message: "relay disabled" } });
+        }
         delivered = this.forwardToIp(net, packet.destId, msg.forwardData.data);
         this.logDebug(`互联 protobuf 转发接收 网络编号=${networkCode} 目标=${intToIp(packet.destId)} 已投递=${delivered}`);
       }
@@ -565,6 +775,19 @@ export class Vnts2Room {
 
   async forwardToPeers(networkCode, dest, bytes) {
     if (!this.peerServers.length || !this.peerToken) return false;
+    // 与 Rust forward_with_best_route 的思路一致：优先只发给缓存中持有目标 IP 的互联节点，
+    // 按延迟从低到高尝试；失败或没有缓存路由时才回退到全部互联节点，避免重复投递和额外请求。
+    const routes = this.remoteClients(networkCode)
+      .filter((client) => (client.ip >>> 0) === (dest >>> 0) && client.online)
+      .sort((a, b) => (a.latencyMs || 10) - (b.latencyMs || 10));
+    const preferred = [];
+    for (const route of routes) {
+      if (!route.remotePeer || preferred.includes(route.remotePeer)) continue;
+      preferred.push(route.remotePeer);
+    }
+    const peers = preferred.length
+      ? [...preferred, ...this.peerServers.filter((peer) => !preferred.includes(peer))]
+      : this.peerServers;
     let delivered = false;
     const init = {
       method: "POST",
@@ -576,7 +799,7 @@ export class Vnts2Room {
       body: encodeServerMessage({ forwardData: { networkCode, data: bytes } }),
       signal: AbortSignal.timeout(15000)
     };
-    for (const peer of this.peerServers) {
+    for (const peer of peers) {
       try {
         const url = `${peer}/peer/message`;
         const res = await fetch(url, init);
@@ -585,6 +808,8 @@ export class Vnts2Room {
           const peerDelivered = !!body.authRes?.success;
           delivered = delivered || peerDelivered;
           this.logDebug(`互联 protobuf 转发发送 网络编号=${networkCode} 目标=${intToIp(dest)} 节点=${peer} 已投递=${peerDelivered}`);
+          // 已有一个节点成功投递就停止，避免同一数据包被多个节点重复下发
+          if (peerDelivered) break;
         }
       } catch (error) {
         this.logInfo(`互联转发失败 网络=${networkCode} 目标=${intToIp(dest)} 节点=${peer} 原因=${error.message || String(error)}`);
@@ -599,6 +824,7 @@ export class Vnts2Room {
     if (!force && now - this.peerClientCacheTime < 5000) return;
     const next = new Map();
     const networkCodes = Array.from(this.networks.keys());
+    const requestedNetworks = new Set(networkCodes);
     const newPeerStatus = new Map();
     for (const peer of this.peerServers) {
       let online = false;
@@ -617,10 +843,24 @@ export class Vnts2Room {
         online = true;
         const body = parseServerMessage(await readResponseBytes(res));
         for (const network of body.clientInfoRes?.networks || []) {
+          if (!requestedNetworks.has(network.networkCode)) continue;
           if (!isNetworkAllowed(this.allowedNetworks, network.networkCode)) continue;
           const list = next.get(network.networkCode) || [];
           for (const client of network.clients || []) {
-            list.push({ ip: client.ip >>> 0, latencyMs: client.latencyMs || 10, online: true, remotePeer: peer });
+            const clientIp = client.ip >>> 0;
+            if (!clientIp) continue;
+            list.push({
+              ip: clientIp,
+              latencyMs: client.latencyMs || 10,
+              online: true,
+              remotePeer: peer,
+              subnets: normalizeSubnets(client.subnets),
+              deviceId: client.deviceId || "",
+              name: client.name || "",
+              version: client.version || "",
+              keySign: client.keySign || "",
+              clientType: client.clientType || 0
+            });
           }
           next.set(network.networkCode, list);
         }
@@ -630,13 +870,15 @@ export class Vnts2Room {
       newPeerStatus.set(peer, online);
     }
     this.peerServerStatus = newPeerStatus;
-    const signature = JSON.stringify(Array.from(next.entries()).map(([code, list]) => [code, list.map((c) => [c.ip, c.online, c.dataVersion || 0, c.remotePeer]).sort()]).sort());
+    const signature = JSON.stringify(Array.from(next.entries()).map(([code, list]) => [code, list.map((c) => [c.ip, c.online, c.dataVersion || 0, c.remotePeer, c.subnets || [], c.deviceId || "", c.name || "", c.version || "", c.keySign || "", c.clientType || 0]).sort()]).sort());
     if (signature !== this.peerClientCacheSignature) {
       for (const code of next.keys()) {
         if (!isNetworkAllowed(this.allowedNetworks, code)) continue;
         const net = this.ensureNetwork(code);
         net.dataVersion += 1;
       }
+      // 互联节点可能被删除，增量列表无法表达“删除”，下一次请求改为全量下发
+      for (const net of this.networks.values()) net.forceFullClientList = true;
       this.peerClientCacheSignature = signature;
       this.logDebug(`互联客户端列表已更新 网络数=${next.size}`);
     }
@@ -651,6 +893,7 @@ export class Vnts2Room {
   exportPeerClientInfo() {
     const networks = [];
     for (const [code, net] of this.networks.entries()) {
+      if (!isNetworkAllowed(this.allowedNetworks, code)) continue;
       networks.push({
         networkCode: code,
         dataVersion: net.dataVersion,
@@ -664,7 +907,9 @@ export class Vnts2Room {
             keySign: d.keySign,
             online: !!d.online,
             lastConnectedTime: d.lastConnectedTime || 0,
-            dataVersion: d.dataVersion || 0
+            dataVersion: d.dataVersion || 0,
+            subnets: d.subnets || [],
+            clientType: d.clientType || 0
           }))
       });
     }
@@ -675,12 +920,22 @@ export class Vnts2Room {
     const requested = new Set((networkCodes || []).filter(Boolean));
     const networks = [];
     for (const [code, net] of this.networks.entries()) {
+      if (!isNetworkAllowed(this.allowedNetworks, code)) continue;
       if (requested.size && !requested.has(code)) continue;
       networks.push({
         networkCode: code,
         clients: Array.from(net.devices.values())
           .filter((d) => d.ip && d.online)
-          .map((d) => ({ ip: d.ip, latencyMs: d.latencyMs || 10 }))
+          .map((d) => ({
+            ip: d.ip,
+            latencyMs: d.latencyMs || 10,
+            subnets: d.subnets || [],
+            deviceId: d.deviceId,
+            name: d.name,
+            version: d.version,
+            keySign: d.keySign,
+            clientType: d.clientType || 0
+          }))
       });
     }
     return { networks };
@@ -697,6 +952,10 @@ export class Vnts2Room {
     if (session.pendingConfirmation) {
       net.devices.delete(session.deviceId);
       net.ipToDevice.delete(session.ip);
+      // 预注册设备可能已出现在其他客户端的列表里，删除后需要触发一次全量刷新
+      net.forceFullClientList = true;
+      net.dataVersion += 1;
+      this._dataDirty = true;
       this.logInfo(`预注册未确认，释放地址 网络编号=${session.networkCode} 设备ID=${session.deviceId} 虚拟IP=${intToIp(session.ip)}`);
     } else {
       device.online = false;
@@ -735,6 +994,7 @@ export class Vnts2Room {
         if (!device.online && device.disconnectTime && now - device.disconnectTime > this.leaseDurationMs) {
           net.devices.delete(deviceId);
           net.ipToDevice.delete(device.ip);
+          net.forceFullClientList = true;
           net.dataVersion += 1;
           this._dataDirty = true;
           deletedDevices++;
@@ -796,7 +1056,9 @@ export class Vnts2Room {
           disconnectTime: device.disconnectTime,
           dataVersion: device.dataVersion,
           txBytes: device.txBytes || 0,
-          rxBytes: device.rxBytes || 0
+          rxBytes: device.rxBytes || 0,
+          geo: device.geo || null,
+          subnets: device.subnets || []
         });
       }
     }
@@ -811,6 +1073,134 @@ export class Vnts2Room {
     } catch (error) {
       this.reportError("调度维护任务失败", error);
     }
+  }
+
+  // 从 Worker 入口写入的 x-cf-* 头读取客户端地区；DO 内 request.cf 不可靠
+  getClientGeo(request) {
+    const read = (name) => {
+      const raw = request.headers.get(name) || "";
+      if (!raw) return "";
+      try {
+        return decodeURIComponent(raw).trim();
+      } catch (error) {
+        return raw.trim();
+      }
+    };
+    const geo = {
+      country: read("x-cf-country"),
+      region: read("x-cf-region"),
+      city: read("x-cf-city"),
+      colo: read("x-cf-colo")
+    };
+    if (!geo.country && !geo.region && !geo.city && !geo.colo && request.cf) {
+      geo.country = request.cf.country || "";
+      geo.region = request.cf.region || "";
+      geo.city = request.cf.city || "";
+      geo.colo = request.cf.colo || "";
+    }
+    if (!geo.country && !geo.region && !geo.city && !geo.colo) return null;
+    // 限制长度，避免异常请求头把持久化的设备记录撑大
+    return {
+      country: geo.country.slice(0, 8),
+      region: geo.region.slice(0, 64),
+      city: geo.city.slice(0, 64),
+      colo: geo.colo.slice(0, 8)
+    };
+  }
+
+  countryName(code) {
+    if (!code) return "";
+    const key = String(code).toUpperCase();
+    if (SPECIAL_REGION_NAMES[key]) return SPECIAL_REGION_NAMES[key];
+    if (REGION_NAME_CACHE.has(key)) return REGION_NAME_CACHE.get(key);
+    let name = key;
+    try {
+      if (typeof Intl !== "undefined" && typeof Intl.DisplayNames === "function") {
+        name = new Intl.DisplayNames(["zh-CN"], { type: "region" }).of(key) || key;
+      }
+    } catch (error) {
+      // 运行时不支持 Intl.DisplayNames 时退回国家代码
+    }
+    REGION_NAME_CACHE.set(key, name);
+    return name;
+  }
+
+  countryNameEn(code) {
+    if (!code) return "";
+    const key = String(code).toUpperCase();
+    if (REGION_EN_NAME_CACHE.has(key)) return REGION_EN_NAME_CACHE.get(key);
+    let name = key;
+    try {
+      if (typeof Intl !== "undefined" && typeof Intl.DisplayNames === "function") {
+        name = new Intl.DisplayNames(["en"], { type: "region" }).of(key) || key;
+      }
+    } catch (error) {
+      // 忽略 Intl 不可用的情况
+    }
+    REGION_EN_NAME_CACHE.set(key, name);
+    return name;
+  }
+
+  // 页面展示格式：中国 · Guangdong · Shenzhen (HKG)
+  formatClientGeo(geo) {
+    if (!geo) return "-";
+    const country = geo.country ? String(geo.country) : "";
+    const region = geo.region ? String(geo.region) : "";
+    const city = geo.city ? String(geo.city) : "";
+    const colo = geo.colo ? String(geo.colo) : "";
+    if (!country && !region && !city && !colo) return "-";
+    const parts = [];
+    if (country) parts.push(this.countryName(country));
+    // region 和 city 相同是常见情况（如新加坡），避免重复显示
+    if (region && region !== city) parts.push(region);
+    // 城市名与英文国名相同（如 Singapore）时省略城市
+    const enCountry = country ? this.countryNameEn(country) : "";
+    if (city && city !== region && city.toLowerCase() !== enCountry.toLowerCase()) parts.push(city);
+    const text = parts.join(" · ");
+    if (colo) return text ? `${text} (${colo})` : colo;
+    return text || "-";
+  }
+
+  formatClientColo(geo) {
+    return geo && geo.colo ? String(geo.colo) : "-";
+  }
+
+  // DO 机房展示格式：中国 · HKG
+  formatDoLocation(location) {
+    if (!location) return "探测失败";
+    const country = location.loc ? this.countryName(location.loc) : "";
+    const colo = location.colo ? String(location.colo) : "";
+    return [country, colo].filter(Boolean).join(" · ") || "未知";
+  }
+
+  // 从 DO 内部访问 trace 端点探测出口机房，近似代表 DO 所在机房。
+  // /test 默认自动检测，缓存 10 分钟避免反复产生子请求。
+  async getDoLocation() {
+    const now = Date.now();
+    if (this.doLocationCacheTime && now - this.doLocationCacheTime < 10 * 60 * 1000) {
+      return this.doLocationCache;
+    }
+    try {
+      const signal =
+        typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(3000)
+          : undefined;
+      const response = await fetch("https://cloudflare.com/cdn-cgi/trace", { signal });
+      const text = await response.text();
+      const trace = {};
+      for (const line of text.split("\n")) {
+        const idx = line.indexOf("=");
+        if (idx <= 0) continue;
+        const key = line.slice(0, idx);
+        if (key === "colo" || key === "loc") trace[key] = line.slice(idx + 1).trim();
+      }
+      this.doLocationCache = trace.colo ? { colo: trace.colo, loc: trace.loc || "" } : null;
+    } catch (error) {
+      this.logDebug(`DO 机房位置探测失败 原因=${errorMessage(error)}`);
+      this.doLocationCache = null;
+    }
+    this.doLocationCacheTime = now;
+    return this.doLocationCache;
   }
 
   status() {
@@ -872,10 +1262,12 @@ export class Vnts2Room {
     return parts.join("");
   }
 
-  roomInfo() {
+  roomInfo(networkCode) {
     const networks = [];
     const gateways = [];
+    // /room 认证的是单个网络；不按 networkCode 过滤会把其他网络的网关和同 IP 客户端混进来
     for (const [code, net] of this.networks.entries()) {
+      if (networkCode && code !== networkCode) continue;
       const cfg = net.config;
       gateways.push({
         networkCode: code,
@@ -898,7 +1290,9 @@ export class Vnts2Room {
           keySign: d.keySign,
           lastConnectedTime: d.lastConnectedTime,
           txBytes: d.txBytes || 0,
-          rxBytes: d.rxBytes || 0
+          rxBytes: d.rxBytes || 0,
+          geo: d.geo || null,
+          subnets: d.subnets || []
         }))
       });
     }
@@ -907,6 +1301,7 @@ export class Vnts2Room {
 
   async handleTestPage(request, url) {
     const data = this.status();
+    data["DO机房位置"] = this.formatDoLocation(await this.getDoLocation());
     if (wantsJson(request, url)) return Response.json(data);
     return htmlResponse(renderTestHtml(data));
   }
@@ -914,19 +1309,26 @@ export class Vnts2Room {
   async handleRoomPage(request, url) {
     const auth = await this.authorizeStatusRequest(request, url);
     if (!auth.ok) return htmlResponse(renderLoginHtml(auth.message || "请输入正确的网络编号和网关"));
-    const info = this.roomInfo();
-    // 互联服务端上客户端
-    info.peerClients = Array.from(this.peerClientCache.entries()).map(([networkCode, clients]) => ({
+    const info = this.roomInfo(auth.networkCode);
+    // 互联服务端上客户端：只展示当前认证网络，避免多个网络的同 IP 客户端混在一起
+    info.peerClients = Array.from(this.peerClientCache.entries())
+      .filter(([networkCode]) => networkCode === auth.networkCode)
+      .map(([networkCode, clients]) => ({
       networkCode,
       clients: clients.map((client) => ({
         ip: intToIp(client.ip),
-        peer: client.remotePeer
+        peer: client.remotePeer,
+        subnets: client.subnets || [],
+        name: client.name || "",
+        version: client.version || "",
+        deviceId: client.deviceId || ""
       }))
     }));
     // 构建设备列表：网关 + 本地客户端 + 互联客户端
     const devices = [];
+    const doLocation = this.formatDoLocation(await this.getDoLocation());
     for (const g of info.gateways || []) {
-      devices.push({ 类型: "网关", 虚拟IP: g.ip, 名称: g.name, 版本: g.version, 状态: "在线", 上线时间: formatTime(Math.floor(this.startTime / 1000)) });
+      devices.push({ 类型: "网关", 虚拟IP: g.ip, 名称: g.name, 版本: g.version, 状态: "在线", 上线时间: formatTime(Math.floor(this.startTime / 1000)), 地区: doLocation, 地区详情: doLocation });
     }
     for (const net of info.networks || []) {
       for (const d of net.devices) {
@@ -938,6 +1340,10 @@ export class Vnts2Room {
           加密: d.keySign ? "是" : "否",
           上传: formatBytes(d.txBytes),
           下载: formatBytes(d.rxBytes),
+          // 列表只显示接入机房代码，完整地区放到 title，避免把接入点误认为客户端真实所在地
+          地区: this.formatClientColo(d.geo),
+          地区详情: this.formatClientGeo(d.geo),
+          子网: (d.subnets || []).map((s) => `${intToIp(s.network)}/${s.prefixLen}`).join(", ") || "-",
           上线时间: formatTime(d.lastConnectedTime)
         });
       }
@@ -946,7 +1352,9 @@ export class Vnts2Room {
     for (const pc of info.peerClients || []) {
       for (const c of pc.clients || []) {
         devices.push({
-          类型: "互联", 虚拟IP: c.ip, 状态: "在线", 服务端: c.peer
+          类型: "互联", 虚拟IP: c.ip, 名称: c.name || "互联", 版本: c.version || "-",
+          状态: "在线", 设备ID: c.deviceId || "-", 服务端: c.peer, 地区: "-", 地区详情: "-",
+          子网: (c.subnets || []).map((s) => `${intToIp(s.network)}/${s.prefixLen}`).join(", ") || "-"
         });
       }
     }
@@ -995,6 +1403,7 @@ export class Vnts2Room {
     const cookies = parseCookies(request.headers.get("Cookie") || "");
     const networkCode = url.searchParams.get("network") || cookies.network_code || "";
     const gateway = url.searchParams.get("gateway") || url.searchParams.get("ip") || cookies.gateway_ip || "";
+    if (!networkCode) return { ok: false, message: "请输入网络编号" };
     if (!isNetworkAllowed(this.allowedNetworks, networkCode)) return { ok: false, message: `网络编号 ${networkCode} 未被服务端允许` };
     const cfg = this.networks.get(networkCode)?.config || defaultNetworkConfig(this.defaultGatewayIp);
     if (gateway !== intToIp(cfg.gateway)) return { ok: false, message: "网关地址不匹配" };
@@ -1203,8 +1612,23 @@ function parseBool(raw) {
   return ["1", "true", "yes", "on"].includes(String(raw || "").trim().toLowerCase());
 }
 
-function isRelayDataMessage(msgType) {
-  return msgType === MSG.TURN || msgType === MSG.QUIC;
+function isDataRelayMessage(msgType) {
+  return [
+    MSG.TURN,
+    MSG.QUIC,
+    MSG.RELAY_PROBE,
+    MSG.RELAY_PROBE_CLIENT,
+    MSG.RELAY_PROBE_REPLY_CLIENT
+  ].includes(msgType);
+}
+
+function isRelayDisabledPacket(packet) {
+  if (isDataRelayMessage(packet.msgType)) return true;
+  // 广播只保留 ARP/DHCP/发现类小包；大包和选择性广播的大包不走服务端
+  if (packet.msgType === MSG.BROADCAST || packet.msgType === MSG.EXCLUDE_BROADCAST || packet.msgType === MSG.TARGET_BROADCAST) {
+    return packet.payload.length > MAX_RELAY_DISABLED_BROADCAST_BYTES;
+  }
+  return false;
 }
 
 async function sha256Hex(value) {
@@ -1287,7 +1711,7 @@ function renderTestHtml(status) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>服务状态 - VNT2</title>
-  <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+  <script src="https://cdn.staticfile.net/vue/3.5.22/vue.global.prod.js"></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
@@ -1368,6 +1792,10 @@ function renderTestHtml(status) {
       <div class="status-item">
         <span class="status-label">支持协议：</span>
         <span class="status-value">{{ status['支持协议'] }}</span>
+      </div>
+      <div class="status-item">
+        <span class="status-label">DO机房位置：</span>
+        <span class="status-value">{{ status['DO机房位置'] }}</span>
       </div>
       <div class="status-item">
         <span class="status-label">服务端版本：</span>
@@ -1479,7 +1907,7 @@ function renderLoginHtml(message) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>房间认证 - VNT2</title>
-  <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+  <script src="https://cdn.staticfile.net/vue/3.5.22/vue.global.prod.js"></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
@@ -1586,7 +2014,7 @@ function renderRoomHtml(data) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>客户端列表 - VNT2</title>
-  <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+  <script src="https://cdn.staticfile.net/vue/3.5.22/vue.global.prod.js"></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
@@ -1713,6 +2141,7 @@ function renderRoomHtml(data) {
                     <span v-else style="color:#fff9">↕</span>
                   </span>
                 </th>
+                <th>地区</th>
                 <th>主机名</th>
                 <th>版本</th>
                 <th>状态</th>
@@ -1733,6 +2162,7 @@ function renderRoomHtml(data) {
             <tbody>
               <tr v-for="d in pageDevices" :key="d.虚拟IP + (d.设备ID || '')" :data-type="d.类型">
                 <td>{{ d.虚拟IP }}</td>
+                <td :title="d.地区详情 || d.地区">{{ d.地区 || '-' }}</td>
                 <td>{{ d.名称 }}</td>
                 <td>{{ d.版本 || '-' }}</td>
                 <td><span :class="'status-badge ' + (d.状态 === '在线' ? 'status-online' : 'status-offline')">{{ d.状态 }}</span></td>
@@ -1836,7 +2266,7 @@ function renderPeerLoginHtml(errorMessage) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>互联服务端 - VNT2</title>
-  <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+  <script src="https://cdn.staticfile.net/vue/3.5.22/vue.global.prod.js"></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
@@ -1926,7 +2356,7 @@ function renderPeerHtml(servers) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>互联服务端 - VNT2</title>
-  <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+  <script src="https://cdn.staticfile.net/vue/3.5.22/vue.global.prod.js"></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
@@ -2018,7 +2448,7 @@ function renderLogLoginHtml(errorMessage) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>日志验证 - vnts2-cf</title>
-  <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+  <script src="https://cdn.staticfile.net/vue/3.5.22/vue.global.prod.js"></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
@@ -2135,7 +2565,7 @@ function renderLogHtml(data) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>服务日志 - VNT2</title>
-  <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+  <script src="https://cdn.staticfile.net/vue/3.5.22/vue.global.prod.js"></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; }
